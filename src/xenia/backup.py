@@ -96,7 +96,7 @@ def policy_of(row) -> dict[str, Any]:
            "paths": _parsed(row["paths"]), "service": row["service"],
            "scope": _parsed(row["scope"]), "expires_hint": row["expires_hint"],
            "schemes": _parsed(row["schemes"]),
-           "body_policy": _parsed(row["body_policy"]),
+           "body_policy": broker.body_policy_of(row),
            "quota": quota if any(v is not None for v in quota.values()) else None}
     return {key: value for key, value in out.items() if value not in (None, [], {})}
 

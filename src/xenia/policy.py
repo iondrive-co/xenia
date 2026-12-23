@@ -22,6 +22,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 JSON_TYPES = ("application/json", "text/json", "application/json-rpc")
 FORM_TYPES = ("application/x-www-form-urlencoded",)
+ACTION_KEYS = frozenset({"methods", "paths", "only", "length", "required",
+                         "forbidden", "equals", "in", "prefix", "max", "min"})
 
 
 class Unparsed(Exception):
@@ -135,6 +137,78 @@ def _decimal(value: Any) -> Decimal:
                      ) from exc
 
 
+def validate(policy: dict) -> dict:
+    actions = policy.get("actions") if isinstance(policy, dict) else None
+    if not isinstance(actions, dict) or not actions:
+        raise ValueError("a body policy needs an 'actions' object, and an "
+                         "empty one permits nothing")
+    for name, action in actions.items():
+        label = f"action '{name}'"
+        if not isinstance(action, dict):
+            raise ValueError(f"{label} is not an object")
+        if not action.get("paths"):
+            raise ValueError(f"{label} names no paths")
+        unknown = sorted(set(action) - ACTION_KEYS)
+        if unknown:
+            raise ValueError(f"{label} holds {', '.join(unknown)}, which "
+                             "xenia does not check")
+        for key in ("methods", "paths", "required", "forbidden"):
+            items = action.get(key, [])
+            if not isinstance(items, list) or not all(
+                    isinstance(item, str) and item for item in items):
+                raise ValueError(f"{label} needs {key} to be a list of strings")
+        for key in ("only", "length", "equals", "in", "prefix", "max", "min"):
+            if not isinstance(action.get(key, {}), dict):
+                raise ValueError(f"{label} needs {key} to be an object")
+        for field, names in action.get("only", {}).items():
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise ValueError(f"{label} needs a list of names for only {field}")
+        for field, count in action.get("length", {}).items():
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{label} needs a non-negative length for {field}")
+        for field, values in action.get("in", {}).items():
+            if not isinstance(values, list):
+                raise ValueError(f"{label} needs a list of values for {field}")
+        if "prefix" in action and not action["prefix"]:
+            raise ValueError(f"{label} needs prefix to be a non-empty object")
+        for field, start in action.get("prefix", {}).items():
+            if not isinstance(field, str) or not field:
+                raise ValueError(f"{label} needs a non-empty prefix field name")
+            if not isinstance(start, str) or not start:
+                raise ValueError(f"{label} needs {field} to start with a "
+                                 "non-empty string")
+        for key in ("max", "min"):
+            for field, bound in action.get(key, {}).items():
+                try:
+                    _decimal(bound)
+                except Denied as exc:
+                    raise ValueError(f"{label} caps {field} at {bound!r}, "
+                                     "which is not a number") from exc
+    return actions
+
+
+def needs_v2(actions: dict) -> bool:
+    return any("prefix" in action for action in actions.values())
+
+
+def dump(policy: dict) -> str:
+    if needs_v2(policy["actions"]):
+        return json.dumps({"policy_v2": policy})
+    return json.dumps(policy)
+
+
+def load(raw: str | None) -> dict:
+    if raw is None:
+        return {}
+    try:
+        policy = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"actions": {}}
+    if isinstance(policy, dict) and set(policy) == {"policy_v2"}:
+        policy = policy["policy_v2"]
+    return policy if isinstance(policy, dict) and policy else {"actions": {}}
+
+
 def _matches_route(action: dict, method: str, path: str) -> bool:
     import fnmatch
 
@@ -151,10 +225,10 @@ def check(policy: dict, method: str, url: str, headers: dict,
 
     Returns the action's name, so the record can say which rule let it through.
     """
-    actions = (policy or {}).get("actions") or {}
-    if not actions:
-        raise Denied("this credential has a body policy with no actions in "
-                     "it, which permits nothing")
+    try:
+        actions = validate(policy)
+    except ValueError as exc:
+        raise Denied(str(exc)) from exc
 
     path = urlsplit(url).path or "/"
     candidates = {name: action for name, action in actions.items()
@@ -215,6 +289,13 @@ def _permits(action: dict, rows: list[dict]) -> str | None:
             if not any(_same(value, option) for option in allowed):
                 return f"{field} is {value!r}, which is not one of {allowed}"
 
+        for field, start in action.get("prefix", {}).items():
+            value = _at(row, field)
+            if value is None:
+                return f"{field} must start with {start!r} and is absent"
+            if not isinstance(value, str) or not value.startswith(start):
+                return f"{field} is {value!r}, which does not start with {start!r}"
+
         for field, ceiling in (action.get("max") or {}).items():
             value = _at(row, field)
             if value is None:
@@ -234,14 +315,22 @@ def _permits(action: dict, rows: list[dict]) -> str | None:
 
 def describe(policy: dict) -> list[str]:
     """The policy in words, for `xenia secret list` and the report page."""
+    if not policy:
+        return []
+    try:
+        actions = validate(policy)
+    except ValueError as exc:
+        return [f"Invalid body policy, all requests denied: {exc}"]
     out = []
-    for name, action in sorted(((policy or {}).get("actions") or {}).items()):
+    for name, action in sorted(actions.items()):
         bits = [f"{'/'.join(action.get('methods') or ['*'])} "
                 f"{','.join(action.get('paths') or ['*'])}"]
         for field, allowed in (action.get("in") or {}).items():
             bits.append(f"{field} in {','.join(str(a) for a in allowed)}")
         for field, wanted in (action.get("equals") or {}).items():
             bits.append(f"{field}={wanted}")
+        for field, start in action.get("prefix", {}).items():
+            bits.append(f"{field} starts {start}")
         for field, ceiling in (action.get("max") or {}).items():
             bits.append(f"{field}<={ceiling}")
         out.append(f"{name}: " + "; ".join(bits))

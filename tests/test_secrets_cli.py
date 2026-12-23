@@ -637,6 +637,33 @@ def test_a_credential_with_no_body_policy_says_so(cli, capsys):
     assert "no body policy" in capsys.readouterr().out
 
 
+def test_prefix_requires_a_compatible_broker_and_survives_readback(cli, monkeypatch, capsys):
+    from xenia import backup, readonly
+
+    assert cli("secret", "add", "api-key", "--host", "api.test", stdin=VALUE) == 0
+    original = {"actions": {"read": {"paths": ["/items"]}}}
+    policy = {"actions": {"read": {"paths": ["/items"], "prefix": {"project": "shop-"}}}}
+    assert cli("secret", "body", "api-key", stdin=json.dumps(original)) == 0
+    monkeypatch.setattr(broker, "request", lambda *a, **kw: {"ok": True, "pid": 15})
+    assert cli("secret", "body", "api-key", stdin=json.dumps(policy)) == 2
+    assert "Restart xenia" in capsys.readouterr().err
+    conn = cli.db()
+    assert broker.body_policy_of(broker.entry(conn, "api-key")) == original
+
+    server = broker.Server()
+    monkeypatch.setattr(broker, "request", lambda msg, **kw: server.handle(msg))
+    assert cli("secret", "body", "api-key", stdin=json.dumps(policy)) == 0
+    assert "project starts shop-" in capsys.readouterr().out
+    row = broker.entry(conn, "api-key")
+    stored = json.loads(row["body_policy"])
+    assert stored and not stored.get("actions")
+    assert backup.policy_of(row)["body_policy"] == policy
+    assert "project starts shop-" in readonly.credentials(conn)[0]["actions"][0]
+    assert cli("secret", "body", "api-key", "--show") == 0
+    assert json.loads(capsys.readouterr().out) == policy
+    conn.close()
+
+
 def test_a_service_credential_cannot_be_added_without_one(cli, capsys):
     assert cli("secret", "add", "api-key", "--host", "api.test",
                "--service", "acme", stdin=VALUE) == 2
@@ -833,7 +860,7 @@ def test_granting_for_signing_infers_mutating_even_without_write_flag(cli):
     assert cli("secret", "add", "service-key", "--host", "api.example.com", stdin=VALUE) == 0
     assert cli("secret", "sign", "service-key", "dispatch", "scheme=hmac", "template={body}") == 0
 
-    status = cli("grant", "service-key", "--host", "(sign)", "--until", "2026-12-08",
+    status = cli("grant", "service-key", "--host", "(sign)", "--until", "30d",
                  "--profiles", "dispatch", "--reason", "batch processing")
 
     assert status == 0

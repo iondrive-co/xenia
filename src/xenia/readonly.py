@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import config, plan as plan_mod, redact
+from . import config, plan as plan_mod, policy as bodies, redact
 
 MAX_LIMIT = 500
 DEFAULT_LIMIT = 200
@@ -1387,14 +1387,7 @@ def credentials(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
     for row in rows:
         row["scope_stale"] = _scope_stale(row.get("scope_verified_at"))
-        try:
-            from . import policy as bodies
-            row["actions"] = bodies.describe(
-                json.loads(row["body_policy"]) if row.get("body_policy")
-                else {})
-        except (TypeError, ValueError):
-            row["actions"] = []
-        row.pop("body_policy", None)
+        row["actions"] = bodies.describe(bodies.load(row.pop("body_policy")))
         try:
             row["schemes"] = (sorted(json.loads(row["schemes"]))
                               if row.get("schemes") else [])

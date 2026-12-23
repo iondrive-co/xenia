@@ -324,3 +324,72 @@ def test_a_non_finite_number_is_not_a_number():
     with pytest.raises(policy.Denied, match="not a number"):
         submit({"job": {"kind": "run",
                         "items": [{"id": 1, "size": "Infinity"}]}})
+
+
+OPTIONS = {"actions": {
+    "sell_btc": {"methods": ["POST"], "paths": ["/v5/order/create"],
+                 "equals": {"side": "Sell"}, "prefix": {"symbol": "BTC-"},
+                 "max": {"qty": "0.01"}},
+    "sell_eth": {"methods": ["POST"], "paths": ["/v5/order/create"],
+                 "equals": {"side": "Sell"}, "prefix": {"symbol": "ETH-"},
+                 "max": {"qty": "0.1"}},
+}}
+
+
+def order(symbol, qty, side="Sell"):
+    return json.dumps({"symbol": symbol, "qty": qty, "side": side})
+
+
+def check_order(body, spec=OPTIONS):
+    return policy.check(spec, "POST", "https://api.test/v5/order/create",
+                        JSON, body)
+
+
+def test_a_btc_leg_inside_its_own_cap_passes():
+    assert check_order(order("BTC-23DEC26-95000-C-USDT", "0.01")) == "sell_btc"
+
+
+def test_an_eth_leg_inside_its_own_cap_passes():
+    assert check_order(order("ETH-23DEC26-3500-C-USDT", "0.1")) == "sell_eth"
+
+
+def test_btc_cannot_borrow_the_eth_cap():
+    with pytest.raises(policy.Denied, match="does not start with 'ETH-'"):
+        check_order(order("BTC-23DEC26-95000-C-USDT", "0.1"))
+
+
+def test_eth_over_its_cap_is_refused():
+    with pytest.raises(policy.Denied, match="over the cap"):
+        check_order(order("ETH-23DEC26-3500-C-USDT", "0.2"))
+
+
+def test_an_instrument_no_prefix_names_is_refused():
+    with pytest.raises(policy.Denied):
+        check_order(order("SOL-23DEC26-200-C-USDT", "0.01"))
+
+
+def test_a_missing_prefixed_field_is_refused():
+    with pytest.raises(policy.Denied, match="must start with"):
+        check_order(json.dumps({"qty": "0.01", "side": "Sell"}))
+
+
+def test_a_prefix_is_literal_not_a_pattern():
+    spec = {"actions": {"a": {"methods": ["POST"],
+                              "paths": ["/v5/order/create"],
+                              "prefix": {"symbol": "BTC."}}}}
+    with pytest.raises(policy.Denied):
+        check_order(order("BTC-23DEC26-95000-C-USDT", "0.01"), spec)
+
+
+def test_an_action_with_a_key_xenia_does_not_check_fails_closed():
+    spec = {"actions": {"a": {"methods": ["POST"],
+                              "paths": ["/v5/order/create"],
+                              "maxx": {"qty": "0.01"}}}}
+    with pytest.raises(policy.Denied, match="does not check"):
+        check_order(order("BTC-23DEC26-95000-C-USDT", "5"), spec)
+
+
+def test_a_prefix_is_described_in_words():
+    lines = policy.describe(OPTIONS)
+    assert any("symbol starts ETH-" in line and "qty<=0.1" in line
+               for line in lines)

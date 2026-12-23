@@ -3091,3 +3091,81 @@ def test_the_bodies_directory_is_created_private(wired, tmp_path, monkeypatch):
     call(wired, method="POST", body_file=str(root / "x.json"))
 
     assert root.is_dir() and (root.stat().st_mode & 0o777) == 0o700
+
+
+def test_a_policy_key_xenia_does_not_check_is_refused_on_the_way_in(conn):
+    broker.register(conn, "api-key", backend="memory", hosts=["api.test"])
+    with pytest.raises(ValueError, match="does not check"):
+        broker.set_body_policy(conn, "api-key", {"actions": {"buy": {
+            "methods": ["POST"], "paths": ["/v5/order/create"],
+            "maxx": {"qty": "0.01"}}}})
+    with pytest.raises(ValueError, match="non-empty string"):
+        broker.set_body_policy(conn, "api-key", {"actions": {"buy": {
+            "methods": ["POST"], "paths": ["/v5/order/create"],
+            "prefix": {"symbol": ""}}}})
+    assert broker.body_policy_of(broker.entry(conn, "api-key")) in (None, {})
+    held = broker.set_body_policy(conn, "api-key", {"actions": {"buy": {
+        "methods": ["POST"], "paths": ["/v5/order/create"],
+        "prefix": {"symbol": "ETH-"}, "max": {"qty": "0.1"}}}})
+    assert held["actions"]["buy"]["prefix"] == {"symbol": "ETH-"}
+
+
+@pytest.mark.parametrize("prefix", [None, False, "", [], {}, ["a"], "a",
+                                    {"": "a"}, {"project": ""}, {"project": 7}])
+def test_bad_prefix_is_never_activated_or_shown_as_valid(wired, prefix):
+    allow(wired)
+    bad = {"actions": {"read": {"paths": ["/*"], "prefix": prefix}}}
+    broker.set_body_policy(wired, "gitlab-pat", ITEM_POLICY)
+    with pytest.raises(ValueError):
+        broker.set_body_policy(wired, "gitlab-pat", bad)
+    assert broker.body_policy_of(broker.entry(wired, "gitlab-pat")) == ITEM_POLICY
+
+    wired.execute("UPDATE secret SET body_policy = ?", (json.dumps(bad),))
+    opener = Opener()
+    assert call(wired, opener=opener, url=f"https://{HOST}/items?project=a")["code"] == "off-policy"
+    assert not opener.sent
+    assert "Invalid body policy" in broker.registry(wired)[0]["actions"][0]
+    assert "Invalid body policy" in readonly.credentials(wired)[0]["actions"][0]
+
+
+def test_an_unreadable_saved_policy_never_removes_the_gate(wired):
+    allow(wired)
+    wired.execute("UPDATE secret SET body_policy = ?", ("{",))
+    assert call(wired)["code"] == "off-policy"
+
+
+def test_secondary_body_policy_applies_before_signing(wired_policy, monkeypatch):
+    broker.register(wired_policy, "second", backend="memory", hosts=[HOST],
+                    methods=["POST"])
+    broker.grant(wired_policy, "second", HOST, mutating=True, source="test")
+    broker.set_body_policy(wired_policy, "second", {"actions": {
+        "dispatch": {"paths": ["/v1/items"], "prefix": {"project": "beta"}}}})
+    monkeypatch.setattr(broker.signing, "sign", lambda *_: pytest.fail("signed"))
+    opener = Opener()
+    answer = broker.fetch(wired_policy, {
+        "secret": "api-key", "url": f"https://{HOST}/v1/items", "method": "POST",
+        "headers": {"X-Key": "{{secret:second}}", "X-Sign": "{{sign}}"},
+        "body": {"project": "alpha", "mode": "standard", "dryRun": True, "count": 1},
+    }, store=Store({"api-key": VALUE, "second": "sample-token"}),
+        opener=opener, notify=False)
+    assert answer["code"] == "off-policy"
+    assert "second" in answer["refused"]
+    assert not opener.sent
+
+
+def test_every_redirect_checks_the_secondary_query_policy(wired):
+    allow(wired)
+    broker.register(wired, "second", backend="memory", hosts=[HOST])
+    broker.grant(wired, "second", HOST, source="test")
+    broker.set_body_policy(wired, "second", {"actions": {
+        "read": {"paths": ["/items"], "prefix": {"project": "alpha-"}}}})
+    opener = Opener(Reply(302, headers={"Location": "/items?project=alpha-b"}),
+                    Reply(302, headers={"Location": "/items?project=beta-c"}))
+    answer = call(wired, opener=opener, url=f"https://{HOST}/items?project=alpha-a",
+                  headers={"X-Key": "{{secret}}", "X-Second": "{{secret:second}}"},
+                  store=Store({"gitlab-pat": VALUE, "second": "sample-token"}))
+    assert len(opener.sent) == 2
+    assert answer["status"] == 302
+    assert answer["action"] is None
+    assert any("second" in warning and "does not start" in warning
+               for warning in answer["warnings"])

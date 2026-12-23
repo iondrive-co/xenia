@@ -34,7 +34,6 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Any
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -239,10 +238,19 @@ def set_profile(conn, name: str, profile: str, config_json: dict) -> dict:
 def body_policy_of(row) -> dict:
     if row is None:
         return {}
+    return bodies.load(row["body_policy"])
+
+
+def _require_policy_support(actions: dict) -> None:
     try:
-        return json.loads(row["body_policy"]) if row["body_policy"] else {}
-    except (TypeError, ValueError, IndexError):
-        return {}
+        reply = request({"op": "ping"}, timeout=2)
+    except (BrokerError, OSError, ValueError) as exc:
+        raise ValueError(f"cannot verify the broker's policy support: {exc}") from exc
+    keys = reply.get("action_keys") if isinstance(reply, dict) and reply.get("ok") else None
+    if not isinstance(keys, list) or not all(
+            key in keys for action in actions.values() for key in action):
+        raise ValueError("the broker cannot confirm support for these policy "
+                         "rules. Restart xenia and try again")
 
 
 def set_body_policy(conn, name: str, policy: dict) -> dict:
@@ -253,25 +261,11 @@ def set_body_policy(conn, name: str, policy: dict) -> dict:
     """
     if entry(conn, name) is None:
         raise ValueError(f"no credential called '{name}'")
-    actions = (policy or {}).get("actions")
-    if not isinstance(actions, dict) or not actions:
-        raise ValueError("a body policy needs an 'actions' object, and an "
-                         "empty one permits nothing")
-    for action, spec in actions.items():
-        if not isinstance(spec, dict):
-            raise ValueError(f"action '{action}' is not an object")
-        if not spec.get("paths"):
-            raise ValueError(f"action '{action}' names no paths")
-        for key in ("max", "min"):
-            for field, bound in (spec.get(key) or {}).items():
-                try:
-                    Decimal(str(bound))
-                except (ArithmeticError, TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"action '{action}' caps {field} at {bound!r}, which "
-                        f"is not a number") from exc
+    actions = bodies.validate(policy)
+    if bodies.needs_v2(actions) and _database_of(conn) == str(config.db_path().resolve()):
+        _require_policy_support(actions)
     conn.execute("UPDATE secret SET body_policy = ? WHERE name = ?",
-                 (json.dumps(policy), name))
+                 (bodies.dump(policy), name))
     conn.commit()
     return policy
 
@@ -1899,31 +1893,24 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
         with _stage("bookkeep"):
             nonce = next_nonce(conn, name, time.time())
 
-        rules = body_policy_of(rows[name])
-        permitted: list[str] = []
+        policies = {extra: body_policy_of(rows[extra]) for extra in names
+                    if rows[extra]["body_policy"] is not None}
+        permitted = None
 
         def gate(target_url: str, sent: dict, sent_body: str | None) -> None:
-            """What the request may say, checked on what will actually be sent.
-
-            A check against the template and a signature over the substitution
-            are two different requests, so this sees the substituted one — and
-            it runs before any signature exists.
-            """
-            if not rules:
-                return
-            try:
-                permitted.append(
-                    bodies.check(rules, method, target_url, sent, sent_body))
-            except bodies.Unparsed as exc:
-                raise Refusal(
-                    f"'{name}' has a body policy and this request cannot be "
-                    f"read: {exc}. A body xenia cannot parse is one whose "
-                    f"fields it cannot check, so it is refused rather than "
-                    f"waved through.",
-                    code="off-policy") from exc
-            except bodies.Denied as exc:
-                raise Refusal(f"'{name}' does not permit this request — {exc}",
-                              code="off-policy") from exc
+            nonlocal permitted
+            for credential, rules in policies.items():
+                try:
+                    action = bodies.check(rules, method, target_url, sent, sent_body)
+                except bodies.Unparsed as exc:
+                    raise Refusal(
+                        f"'{credential}' has a body policy and this request "
+                        f"cannot be read: {exc}", code="off-policy") from exc
+                except bodies.Denied as exc:
+                    raise Refusal(f"'{credential}' does not permit this request — {exc}",
+                                  code="off-policy") from exc
+                if credential == name and permitted is None:
+                    permitted = action
 
         target, sent_headers, data, placed, signed = _resolve(
             sending, headers, body, values, name, profiles, nonce,
@@ -2023,8 +2010,11 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
                 for extra in names:
                     _host, following, pinned = permit(rows[extra], following,
                                                       method)
+                if policies:
+                    gate(following, sent_headers,
+                         data.decode() if data is not None else None)
             except Refusal as refused:
-                warnings.append(f"stopped at a redirect: {refused}")
+                warnings.append(f"stopped at a redirect: {scrubber.text(str(refused))}")
                 break
             unrecorded = record(answer)
             if unrecorded:
@@ -2144,7 +2134,7 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
         ("UPDATE secret SET last_used_at = max(coalesce(last_used_at, ''), ?) "
          "WHERE name = ?", (stamp(utcnow()), name)),
     ], reason="; ".join(part for part in (
-        f"action: {permitted[0]}" if permitted else None, file_note) if part)
+        f"action: {permitted}" if permitted else None, file_note) if part)
         or None,
         echoed=echoed, captured={key: captured.get(key) for key in
                                 ("request_path", "response_path",
@@ -2172,7 +2162,7 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
         "secret": name,
         "used": names,
         "signed": signed,
-        "action": permitted[0] if permitted else None,
+        "action": permitted,
         "placed": placed,
         "redirects": redirects,
         "warnings": warnings,
@@ -2809,7 +2799,7 @@ def socket_is_live(path: str, timeout: float = 1.0) -> bool:
 #: documentation of an interface xenia intends to keep, not a list of what the
 #: code happens to do today.
 OPS = {
-    "ping": "is the broker up. -> {ok, pid}",
+    "ping": "is the broker up. -> {ok, pid, action_keys}",
     "ops": "this contract, the refusal codes, and which signing schemes are "
            "available on this machine. -> {ops, codes, schemes}",
     "fetch": "make one authenticated HTTP request. Takes {secret, url, "
@@ -3019,7 +3009,8 @@ class Server:
         reply: dict[str, Any]
 
         if op == "ping":
-            reply = {"ok": True, "pid": os.getpid()}
+            reply = {"ok": True, "pid": os.getpid(),
+                     "action_keys": sorted(bodies.ACTION_KEYS)}
         elif op == "ops":
             reply = {"ops": OPS, "codes": CODES, "timing": TIMING,
                      "schemes": {name: signing.available(name)
