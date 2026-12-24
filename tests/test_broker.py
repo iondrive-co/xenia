@@ -3096,18 +3096,18 @@ def test_the_bodies_directory_is_created_private(wired, tmp_path, monkeypatch):
 def test_a_policy_key_xenia_does_not_check_is_refused_on_the_way_in(conn):
     broker.register(conn, "api-key", backend="memory", hosts=["api.test"])
     with pytest.raises(ValueError, match="does not check"):
-        broker.set_body_policy(conn, "api-key", {"actions": {"buy": {
-            "methods": ["POST"], "paths": ["/v5/order/create"],
-            "maxx": {"qty": "0.01"}}}})
+        broker.set_body_policy(conn, "api-key", {"actions": {"reserve": {
+            "methods": ["POST"], "paths": ["/v1/stock/reserve"],
+            "maxx": {"weight": "0.01"}}}})
     with pytest.raises(ValueError, match="non-empty string"):
-        broker.set_body_policy(conn, "api-key", {"actions": {"buy": {
-            "methods": ["POST"], "paths": ["/v5/order/create"],
-            "prefix": {"symbol": ""}}}})
+        broker.set_body_policy(conn, "api-key", {"actions": {"reserve": {
+            "methods": ["POST"], "paths": ["/v1/stock/reserve"],
+            "prefix": {"sku": ""}}}})
     assert broker.body_policy_of(broker.entry(conn, "api-key")) in (None, {})
-    held = broker.set_body_policy(conn, "api-key", {"actions": {"buy": {
-        "methods": ["POST"], "paths": ["/v5/order/create"],
-        "prefix": {"symbol": "ETH-"}, "max": {"qty": "0.1"}}}})
-    assert held["actions"]["buy"]["prefix"] == {"symbol": "ETH-"}
+    held = broker.set_body_policy(conn, "api-key", {"actions": {"reserve": {
+        "methods": ["POST"], "paths": ["/v1/stock/reserve"],
+        "prefix": {"sku": "BOLT-"}, "max": {"weight": "0.1"}}}})
+    assert held["actions"]["reserve"]["prefix"] == {"sku": "BOLT-"}
 
 
 @pytest.mark.parametrize("prefix", [None, False, "", [], {}, ["a"], "a",

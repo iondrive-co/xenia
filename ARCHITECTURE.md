@@ -36,12 +36,19 @@ Values live in the operating system's store; xenia holds the name, the policy an
 
 HTTP quotas count received body bytes and each outgoing request, including redirects, against every credential used. The broker reserves capacity before sending or reading and keeps completed usage reserved until its ledger write commits. A failed read that reports no byte count keeps its allowance charged, with that uncertainty recorded. Signing-only calls are outside these quotas. A response that exhausts its byte allowance succeeds only when its completion can be established without reading beyond the allowance.
 
+HTTPS connections are kept only for hosts listed in `reuse.hosts`, which takes no wildcard. A kept connection is used again only for the same host, port, pinned address, egress route, credential revisions and approvals. The pool holds the bare socket, never the request or the response, and takes it back only after a final response whose end is certain. `reuse.py` sends each request once. When a kept connection turns out to be closed, `broker.py` records and charges the lost attempt, then asks once more on a new connection, for `GET` and `HEAD` only. A write is never sent twice.
+
+`idle_read` and `idle_write` are at most 120 seconds, `max_age` at most 3600 and `keep` (per key) at most 32; a value out of range turns reuse off. The pool holds at most 64 connections. The service closes expired ones every five seconds, and all of them when the `reuse` rule changes or the service stops. Every 30 seconds it closes those whose approval ended or whose credential changed.
+
+Callers and signing schemes cannot set `Host`, or the headers that frame a message or manage its connection; xenia sets those itself.
+
 | Module | What is in it |
 | --- | --- |
 | `vault.py` | the OS stores — Secret Service over `dbus.py`, Keychain over `security` — behind `get`/`set`/`delete` |
 | `broker.py` | policy, grants, held values and cached profiles ([SIGNING](SIGNING.md#holding-a-value)), the request itself, the socket contract and the scrubbing |
 | `signing.py` | how a credential authenticates a request without appearing in it — `Context`, `SCHEMES`, `SchemeError` |
 | `providers.py` | configured external signing commands, one-shot or resident, their pins and their bounded JSON protocols — [contract](SIGNING.md) |
+| `reuse.py` | kept connections for the hosts named under `reuse` in the site config — `Pool`, `Lease`, `Answer`, `send`, `Lost` |
 | `policy.py` | what a request may say, over its parsed body and query — `check`, `fields`, `Denied`, `Unparsed` |
 | `secrets.py` | first-use setup for the store, and adding, renaming, removing and approving credentials — `add`, `rename`, `remove`, shared by the command and the page |
 | `backup.py` | copying each credential added or changed since the last copy into a password manager - `Bitwarden`, `Command`, `pending`, `run` |

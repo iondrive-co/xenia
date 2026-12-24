@@ -386,9 +386,9 @@ def test_every_note_fits_bitwardens_cap_on_encrypted_notes(world):
 def test_a_short_note_is_kept_whole(world):
     conn, _store, _told = world
     secrets.add(conn, "gitlab-pat", VALUE, hosts=[HOST])
-    shown = {**backup.policy_of(broker.entry(conn, "gitlab-pat")), "note": "für den Kraken-Abzug"}
+    shown = {**backup.policy_of(broker.entry(conn, "gitlab-pat")), "note": "für den Lagerbestand"}
     notes = backup.notes_for(shown)
-    assert notes.startswith("für den Kraken-Abzug\n\nxenia policy:") and notes.endswith("}")
+    assert notes.startswith("für den Lagerbestand\n\nxenia policy:") and notes.endswith("}")
 
 
 def command_target(tmp_path, answer="{'ref': 'kept-' + seen['name']}"):

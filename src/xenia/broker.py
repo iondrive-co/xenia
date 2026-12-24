@@ -38,7 +38,7 @@ from typing import Any
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
-from . import config, policy as bodies, providers, signing, vault
+from . import config, policy as bodies, providers, reuse, signing, vault
 
 PLACEHOLDER = "{{secret}}"
 
@@ -82,6 +82,11 @@ DROPPED_HEADERS = frozenset({"set-cookie", "set-cookie2"})
 #: header of the agent's own would send the credential to a different virtual
 #: host at the same place while every check still passed.
 CALLER_MAY_NOT_SET = frozenset({"host"})
+
+FRAMING_HEADERS = frozenset({
+    "connection", "content-length", "keep-alive", "proxy-connection", "te",
+    "trailer", "transfer-encoding", "upgrade"})
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 #: The pseudo-host a signature-only use is approved against. There is no
 #: hostname in a `sign` call, and a grant has to be scoped to something.
@@ -938,6 +943,32 @@ def _read_body_file(path: Any) -> tuple[str, int, str]:
     return text, len(raw), hashlib.sha256(raw).hexdigest()
 
 
+def _check_headers(headers: dict) -> None:
+    for key, value in headers.items():
+        if not HEADER_NAME.fullmatch(str(key)):
+            raise Refusal(f"not an HTTP header name: {str(key)!r}",
+                          code="malformed")
+        if any(mark in str(value) for mark in "\r\n\0"):
+            raise Refusal(f"the {key} header has a line break or a NUL in its "
+                          f"value, which could start a header of its own",
+                          code="malformed")
+    named = {str(key).lower(): str(key) for key in headers}
+    routing = sorted(named[key] for key in named.keys() & CALLER_MAY_NOT_SET)
+    if routing:
+        raise Refusal(
+            f"xenia sets {', '.join(routing)} itself. A Host header of your "
+            f"own would send the credential to a different virtual host on "
+            f"the approved address, which is the binding this refusal exists "
+            f"to keep.", code="off-policy")
+    framing = sorted(named[key] for key in named.keys() & FRAMING_HEADERS)
+    if framing:
+        raise Refusal(
+            f"xenia sets {', '.join(framing)} itself, from the body it sends "
+            f"and the connection it sends it on. One that disagreed could make "
+            f"the far side read part of this request as another. Leave it out "
+            f"and send the rest as it is.", code="off-policy")
+
+
 def _json_body(body: Any) -> tuple[str, bool]:
     if isinstance(body, (dict, list)):
         return json.dumps(body), True
@@ -1153,6 +1184,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 _egress_cache: dict[str, Any] = {"stamp": None, "rule": {}}
 _egress_state = {"down_until": 0.0}
+_pool = reuse.Pool()
 
 
 def _egress_rule() -> dict[str, Any]:
@@ -1164,6 +1196,7 @@ def _egress_rule() -> dict[str, Any]:
         stamp = None
     if stamp != _egress_cache["stamp"]:
         rule: dict[str, Any] = {}
+        loaded: Any = {}
         try:
             loaded = json.loads(path.read_text() or "{}") if stamp else {}
             raw = loaded.get("egress") if isinstance(loaded, dict) else None
@@ -1176,8 +1209,53 @@ def _egress_rule() -> dict[str, Any]:
                 }
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             rule = {}
-        _egress_cache.update(stamp=stamp, rule=rule)
+        try:
+            kept = reuse.rule_from(loaded.get("reuse"))
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            kept = {}
+        changed = kept != _egress_cache.get("reuse", {})
+        _egress_cache.update(stamp=stamp, rule=rule, reuse=kept)
+        if changed:
+            _pool.clear()
     return _egress_cache["rule"]
+
+
+def sweep_kept(conn) -> int:
+    database, now = _database_of(conn), stamp(utcnow())
+    live = {tuple(row) for row in conn.execute(
+        "SELECT secret.name, secret.revision, secret_grant.id "
+        "FROM secret_grant JOIN secret USING (name) "
+        "WHERE secret_grant.revoked_at IS NULL "
+        "  AND secret_grant.expires_at > ? AND secret_grant.ceiling_at > ?",
+        (now, now))}
+
+    def wanted(key: tuple) -> bool:
+        owner = key[3]
+        return owner[:1] != (database,) or live.issuperset(owner[1:])
+
+    return _pool.retain(wanted)
+
+
+def _reuse_for(target: str, pinned: str, owner: tuple,
+               fresh: bool = False) -> dict[str, Any] | None:
+    _egress_rule()
+    generation = _pool.generation
+    rule = _egress_cache.get("reuse")
+    parts = urlsplit(target)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not rule or not pinned or parts.scheme != "https" \
+            or host not in rule["hosts"]:
+        return None
+    egress = _egress_for(host, pinned)
+    source = _egress_rule().get("source", "")
+
+    def route(sock) -> str:
+        return source if source and sock.getsockname()[0] == source else ""
+
+    return {"pool": _pool, "rule": rule, "generation": generation,
+            "route": route, "fresh": fresh,
+            "key": (host, parts.port or 443, pinned, owner),
+            "wanted": egress["source"] if egress else ""}
 
 
 def _egress_for(host: str, address: str) -> dict[str, Any] | None:
@@ -1228,6 +1306,8 @@ def _opener(pinned: str = ""):
         return urllib.request.build_opener(_NoRedirects)
 
     class Secure(http.client.HTTPSConnection):
+        response_class = reuse.Answer
+
         def connect(self):
             self.sock = _connect(pinned, self.port, self.timeout,
                                  self.source_address, self.host)
@@ -1238,12 +1318,22 @@ def _opener(pinned: str = ""):
             self.sock = context.wrap_socket(self.sock, server_hostname=self.host)
 
     class Plain(http.client.HTTPConnection):
+        response_class = reuse.Answer
+
         def connect(self):
             self.sock = _connect(pinned, self.port, self.timeout,
                                  self.source_address, self.host)
 
     class SecureHandler(urllib.request.HTTPSHandler):
         def https_open(self, req):
+            plan = getattr(req, "reuse", None)
+            if plan and not req._tunnel_host and not req.has_proxy():
+                def make():
+                    return Secure(req.host, timeout=req.timeout,
+                                  context=getattr(self, "_context", None))
+
+                response, req.lease = reuse.send(req=req, make=make, **plan)
+                return response
             return self.do_open(Secure, req,
                                 context=getattr(self, "_context", None))
 
@@ -1263,16 +1353,26 @@ def _origin(url: str) -> tuple[str, str, int | None]:
 def _send(target: str, method: str, headers: dict, data: bytes | None,
           timeout: float, opener=None, pinned: str = "",
           sink: Path | None = None, watch=None,
-          deadline: float | None = None, meter=None) -> dict:
+          deadline: float | None = None, meter=None,
+          owner: tuple = (), fresh: bool = False) -> dict:
     request = urllib.request.Request(target, data=data, method=method)
     for key, value in headers.items():
         request.add_header(key, value)
+    request.lease = None
+    unread = data is not None and method in reuse.READS
+    request.reuse = None if opener or unread or sink is not None \
+        else _reuse_for(target, pinned, owner, fresh)
 
     opener = opener or _opener(pinned)
+    whole = False
     try:
         response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         response = exc
+    except BaseException:
+        if request.lease is not None:
+            request.lease.close()
+        raise
     try:
         # ONLY a success is streamed. A redirect's body is routing, not
         # content, and has to stay in `raw` for the hop loop to read; an error
@@ -1284,10 +1384,13 @@ def _send(target: str, method: str, headers: dict, data: bytes | None,
                     "streamed": _drain_to_file(response, sink, watch,
                                                deadline, timeout, meter)}
         raw, cut = _read_response(response, config.FETCH_MAX_BYTES + 1, meter)
+        whole = cut is None
         return {"status": response.status, "reason": response.reason or "",
                 "headers": dict(response.headers.items()), "raw": raw,
                 "cut": cut}
     finally:
+        if request.lease is not None:
+            request.lease.finish(whole)
         close = getattr(response, "close", None)
         if close is not None:
             close()
@@ -1863,15 +1966,7 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
                 "decode these bytes, so there is nowhere in the reply to put "
                 "them and a file is the only answer that keeps them whole",
                 code="malformed")
-        forbidden = [key for key in (headers or {})
-                     if str(key).lower() in CALLER_MAY_NOT_SET]
-        if forbidden:
-            raise Refusal(
-                f"xenia sets {', '.join(sorted(forbidden))} itself. A Host "
-                f"header of your own would send the credential to a different "
-                f"virtual host on the approved address, which is the binding "
-                f"this refusal exists to keep.",
-                code="off-policy")
+        _check_headers(headers)
 
         names = credentials_named(url, headers, body, name)
         rows, grants, values, host, sending, pinned = _authorise(
@@ -1915,6 +2010,7 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
         target, sent_headers, data, placed, signed = _resolve(
             sending, headers, body, values, name, profiles, nonce,
             time.time(), scrubber, gate=gate)
+        _check_headers(sent_headers)
 
         if not placed:
             raise Refusal(
@@ -1977,13 +2073,41 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
             duration_ms=int((time.monotonic() - started) * 1000),
             echoed=echoed, **(captured or {}))
 
-    try:
-        sent = True
+    owner = (_database_of(conn), *sorted(
+        (each, rows[each]["revision"], grants[each]["id"]) for each in names))
+
+    def ask(limit: float, fresh: bool = False) -> dict:
         meter.sent = True
         with _stage("upstream"):
-            answer = _send(target, method, sent_headers, data, timeout,
-                           opener, pinned, sink=sink, watch=watch,
-                           deadline=deadline, meter=meter)
+            return _send(target, method, sent_headers, data, limit, opener,
+                         pinned, sink=sink, watch=watch, deadline=deadline,
+                         meter=meter, owner=owner, fresh=fresh)
+
+    def upstream() -> dict:
+        began = time.monotonic()
+        try:
+            return ask(timeout)
+        except reuse.Lost as lost:
+            left = timeout - (time.monotonic() - began)
+            if left <= 0:
+                raise
+            unrecorded = record(reason=scrubber.text(str(lost)),
+                                code="sent-outcome-unknown")
+            if unrecorded:
+                warnings.append(f"call not recorded: {unrecorded}")
+            try:
+                meter.open(conn, names)
+            except Refusal as refused:
+                warnings.append(f"not asked a second time: {refused}")
+                raise lost from None
+            warnings.append(
+                f"asked twice: {scrubber.text(str(lost))}. Both requests are "
+                f"on record and count against the quota")
+        return ask(left, fresh=True)
+
+    try:
+        sent = True
+        answer = upstream()
         for _hop in range(config.FETCH_MAX_REDIRECTS):
             location = answer["headers"].get("Location") or \
                 answer["headers"].get("location")
@@ -2025,11 +2149,7 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
                 warnings.append(f"stopped at a redirect: {refused}")
                 break
             target = following
-            meter.sent = True
-            with _stage("upstream"):
-                answer = _send(target, method, sent_headers, data, timeout,
-                               opener, pinned, sink=sink, watch=watch,
-                               deadline=deadline, meter=meter)
+            answer = upstream()
     except Exception as exc:
         detail = scrubber.text(f"{type(exc).__name__}: {exc}")
         if meter.uncertain:
@@ -2841,6 +2961,7 @@ TIMING = ("{received_wall_ms: epoch ms when the broker accepted the "
 CLIENT_READ_TIMEOUT = float(os.environ.get("XENIA_BROKER_READ_TIMEOUT", 20))
 MAX_CLIENTS = int(os.environ.get("XENIA_BROKER_MAX_CLIENTS", 16))
 HELD_SWEEP_S = float(os.environ.get("XENIA_HELD_SWEEP_S", 30))
+KEPT_SWEEP_S = float(os.environ.get("XENIA_KEPT_SWEEP_S", 5))
 
 
 class Server:
@@ -2901,6 +3022,8 @@ class Server:
         self._stopping.clear()
         threading.Thread(target=self._sweep, daemon=True,
                          name="xenia-broker-held").start()
+        threading.Thread(target=self._expire, daemon=True,
+                         name="xenia-broker-kept").start()
         providers.start()
         return self.path
 
@@ -2925,6 +3048,7 @@ class Server:
             self._writer = None
         self._stopping.set()
         forget_held()
+        _pool.clear()
         providers.stop()
 
     def _connection(self) -> sqlite3.Connection:
@@ -2941,10 +3065,19 @@ class Server:
                 continue
             try:
                 sweep_held(conn)
+                sweep_kept(conn)
             except Exception:
                 pass
             finally:
                 conn.close()
+
+    def _expire(self) -> None:
+        while not self._stopping.wait(KEPT_SWEEP_S):
+            try:
+                _egress_rule()
+                _pool.expire()
+            except Exception:
+                pass
 
     def _accept(self) -> None:
         while self._running and self._sock is not None:

@@ -326,70 +326,70 @@ def test_a_non_finite_number_is_not_a_number():
                         "items": [{"id": 1, "size": "Infinity"}]}})
 
 
-OPTIONS = {"actions": {
-    "sell_btc": {"methods": ["POST"], "paths": ["/v5/order/create"],
-                 "equals": {"side": "Sell"}, "prefix": {"symbol": "BTC-"},
-                 "max": {"qty": "0.01"}},
-    "sell_eth": {"methods": ["POST"], "paths": ["/v5/order/create"],
-                 "equals": {"side": "Sell"}, "prefix": {"symbol": "ETH-"},
-                 "max": {"qty": "0.1"}},
+STOCK = {"actions": {
+    "reserve_bolts": {"methods": ["POST"], "paths": ["/v1/stock/reserve"],
+                      "equals": {"mode": "reserve"}, "prefix": {"sku": "BOLT-"},
+                      "max": {"weight": "1.5"}},
+    "reserve_nuts": {"methods": ["POST"], "paths": ["/v1/stock/reserve"],
+                     "equals": {"mode": "reserve"}, "prefix": {"sku": "NUT-"},
+                     "max": {"weight": "4.5"}},
 }}
 
 
-def order(symbol, qty, side="Sell"):
-    return json.dumps({"symbol": symbol, "qty": qty, "side": side})
+def line(sku, weight, mode="reserve"):
+    return json.dumps({"sku": sku, "weight": weight, "mode": mode})
 
 
-def check_order(body, spec=OPTIONS):
-    return policy.check(spec, "POST", "https://api.test/v5/order/create",
+def check_line(body, spec=STOCK):
+    return policy.check(spec, "POST", "https://api.test/v1/stock/reserve",
                         JSON, body)
 
 
-def test_a_btc_leg_inside_its_own_cap_passes():
-    assert check_order(order("BTC-23DEC26-95000-C-USDT", "0.01")) == "sell_btc"
+def test_a_bolt_line_within_its_own_cap_passes():
+    assert check_line(line("BOLT-M8-040-ZINC", "1.5")) == "reserve_bolts"
 
 
-def test_an_eth_leg_inside_its_own_cap_passes():
-    assert check_order(order("ETH-23DEC26-3500-C-USDT", "0.1")) == "sell_eth"
+def test_a_nut_line_within_its_own_cap_passes():
+    assert check_line(line("NUT-M8-HEX-ZINC", "4.5")) == "reserve_nuts"
 
 
-def test_btc_cannot_borrow_the_eth_cap():
-    with pytest.raises(policy.Denied, match="does not start with 'ETH-'"):
-        check_order(order("BTC-23DEC26-95000-C-USDT", "0.1"))
+def test_bolts_cannot_borrow_the_cap_on_nuts():
+    with pytest.raises(policy.Denied, match="does not start with 'NUT-'"):
+        check_line(line("BOLT-M8-040-ZINC", "4.5"))
 
 
-def test_eth_over_its_cap_is_refused():
+def test_nuts_over_their_cap_are_refused():
     with pytest.raises(policy.Denied, match="over the cap"):
-        check_order(order("ETH-23DEC26-3500-C-USDT", "0.2"))
+        check_line(line("NUT-M8-HEX-ZINC", "4.6"))
 
 
-def test_an_instrument_no_prefix_names_is_refused():
+def test_an_item_no_prefix_names_is_refused():
     with pytest.raises(policy.Denied):
-        check_order(order("SOL-23DEC26-200-C-USDT", "0.01"))
+        check_line(line("WASHER-M8-ZINC", "1.5"))
 
 
 def test_a_missing_prefixed_field_is_refused():
     with pytest.raises(policy.Denied, match="must start with"):
-        check_order(json.dumps({"qty": "0.01", "side": "Sell"}))
+        check_line(json.dumps({"weight": "1.5", "mode": "reserve"}))
 
 
 def test_a_prefix_is_literal_not_a_pattern():
     spec = {"actions": {"a": {"methods": ["POST"],
-                              "paths": ["/v5/order/create"],
-                              "prefix": {"symbol": "BTC."}}}}
+                              "paths": ["/v1/stock/reserve"],
+                              "prefix": {"sku": "BOLT."}}}}
     with pytest.raises(policy.Denied):
-        check_order(order("BTC-23DEC26-95000-C-USDT", "0.01"), spec)
+        check_line(line("BOLT-M8-040-ZINC", "1.5"), spec)
 
 
 def test_an_action_with_a_key_xenia_does_not_check_fails_closed():
     spec = {"actions": {"a": {"methods": ["POST"],
-                              "paths": ["/v5/order/create"],
-                              "maxx": {"qty": "0.01"}}}}
+                              "paths": ["/v1/stock/reserve"],
+                              "maxx": {"weight": "1.5"}}}}
     with pytest.raises(policy.Denied, match="does not check"):
-        check_order(order("BTC-23DEC26-95000-C-USDT", "5"), spec)
+        check_line(line("BOLT-M8-040-ZINC", "9"), spec)
 
 
 def test_a_prefix_is_described_in_words():
-    lines = policy.describe(OPTIONS)
-    assert any("symbol starts ETH-" in line and "qty<=0.1" in line
+    lines = policy.describe(STOCK)
+    assert any("sku starts NUT-" in line and "weight<=4.5" in line
                for line in lines)

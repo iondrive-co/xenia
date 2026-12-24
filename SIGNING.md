@@ -104,7 +104,9 @@ and exit successfully:
 
 `signature` must be a nonempty string. `headers` is optional and contains
 additional string-valued HTTP headers. Header names must be HTTP tokens;
-values cannot contain carriage returns or newlines. Xenia places signatures
+values cannot contain carriage returns or newlines. A request is refused if
+a provider sets `Host`, `Content-Length`, `Transfer-Encoding`, `Connection` or
+another header xenia sets itself. Xenia places signatures
 through the existing `{{sign}}` or `{{sign:profile}}` mechanism, or returns
 them for standalone signing. Standalone signing also returns the headers.
 
