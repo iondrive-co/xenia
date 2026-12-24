@@ -904,7 +904,7 @@ def _secret(conn, broker, argv: list[str]) -> int:
                       file=sys.stderr)
                 return 2
         try:
-            held = broker.set_profile(conn, name, profile, settings)
+            held, ended = broker.set_profile(conn, name, profile, settings)
         except ValueError as exc:
             print(f"xenia: {exc}", file=sys.stderr)
             return 2
@@ -913,6 +913,21 @@ def _secret(conn, broker, argv: list[str]) -> int:
         ready = signing.available(scheme)
         print(f"'{name}' signing profile '{profile}' set to {scheme}.")
         print(f"  profiles: {', '.join(sorted(held))}")
+        if ended:
+            print(f"  ended {len(ended)} live signing approval(s) covering "
+                  f"'{profile}'.")
+        standing = [row for row in ended if broker.is_standing(row)]
+        if standing:
+            print("  Work that runs unattended is refused until it is approved "
+                  "again. If it should go on:")
+        for row in standing:
+            covers = ",".join(broker.grant_profiles(row) or [])
+            print(f"    xenia grant {shlex.quote(name)} "
+                  f"--host {shlex.quote(broker.SIGN_SCOPE)} "
+                  f"--until {row['expires_at'][:19]}Z "
+                  f"--profiles {shlex.quote(covers)} "
+                  f"--reason {shlex.quote(row['reason'] or '')}"
+                  f"{' --hold' if broker.holds(row) else ''}")
         if not ready:
             print(f"  NOTE: the {scheme} scheme is not available on this "
                   f"machine — a call using it will refuse with 'unavailable' "
@@ -1297,7 +1312,8 @@ def _usage() -> int:
                                   caller may choose — a caller who picks what
                                   gets signed has a signing oracle. Give it as
                                   JSON when the profile nests, which has no
-                                  `key=value` spelling
+                                  `key=value` spelling. Adding or changing one
+                                  ends the signing approvals that cover it
   xenia secret body NAME [--show] < policy.json
                                   the actions this credential may take, over
                                   the parsed request. Required for a

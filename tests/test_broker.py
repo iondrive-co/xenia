@@ -3169,3 +3169,82 @@ def test_every_redirect_checks_the_secondary_query_policy(wired):
     assert answer["action"] is None
     assert any("second" in warning and "does not start" in warning
                for warning in answer["warnings"])
+
+
+def test_changing_a_profile_revokes_matching_standing_approvals_only(wired):
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"scheme": "hmac", "template": "{body}"})
+    broker.set_profile(wired, "gitlab-pat", "payouts",
+                       {"scheme": "hmac", "template": "{body}"})
+    broker.standing(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                    until=broker.utcnow() + timedelta(days=30),
+                    profiles=["worker-*"], reason="worker batch")
+    broker.standing(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                    until=broker.utcnow() + timedelta(days=30),
+                    profiles=["payouts"], reason="payout batch")
+    broker.grant(wired, "gitlab-pat", HOST, mutating=True, source="test")
+
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"scheme": "hmac", "template": "{method}:{body}"})
+
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "worker-open") is None
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "payouts") is not None
+    assert broker.live_grant(wired, "gitlab-pat", HOST, True) is not None
+
+
+def test_changing_or_adding_a_profile_revokes_an_interactive_sign_grant(wired):
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"scheme": "hmac", "template": "{body}"})
+    broker.grant(wired, "gitlab-pat", broker.SIGN_SCOPE, mutating=True,
+                 source="prompt")
+
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"scheme": "hmac", "template": "{method}:{body}"})
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "worker-open") is None
+
+    broker.grant(wired, "gitlab-pat", broker.SIGN_SCOPE, mutating=True,
+                 source="prompt")
+    broker.set_profile(wired, "gitlab-pat", "extra",
+                       {"scheme": "hmac", "template": "{body}"})
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "worker-open") is None
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "extra") is None
+
+
+def test_adding_unrelated_profile_keeps_scoped_standing_approval(wired):
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"scheme": "hmac", "template": "{body}"})
+    broker.standing(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                    until=broker.utcnow() + timedelta(days=30),
+                    profiles=["worker-open"], reason="worker only")
+
+    broker.set_profile(wired, "gitlab-pat", "other-job",
+                       {"scheme": "hmac", "template": "{body}"})
+
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "worker-open") is not None
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "other-job") is None
+
+
+def test_reinstalling_an_identical_profile_keeps_live_approvals(wired):
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"scheme": "hmac", "template": "{body}"})
+    broker.standing(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                    until=broker.utcnow() + timedelta(days=30),
+                    profiles=["worker-open"], reason="worker only")
+    broker.grant(wired, "gitlab-pat", broker.SIGN_SCOPE, mutating=True,
+                 source="prompt")
+
+    broker.set_profile(wired, "gitlab-pat", "worker-open",
+                       {"template": "{body}", "scheme": "hmac"})
+
+    assert broker.live_grant(wired, "gitlab-pat", broker.SIGN_SCOPE,
+                             True, "worker-open") is not None
+    live = [g for g in broker.grants(wired)
+            if g["name"] == "gitlab-pat" and g["host"] == broker.SIGN_SCOPE]
+    assert len(live) == 2

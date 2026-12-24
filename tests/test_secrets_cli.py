@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -882,6 +883,41 @@ def test_a_standing_approval_can_hold_the_value(cli, capsys):
     row = cli.db().execute("SELECT hold FROM secret_grant WHERE name = 'service-key' "
                            "AND revoked_at IS NULL").fetchone()
     assert row["hold"] == 1
+
+
+def test_changing_a_profile_reports_ended_signing_approvals(cli, capsys):
+    assert cli("secret", "add", "service-key", "--host", "api.example.com", stdin=VALUE) == 0
+    assert cli("secret", "sign", "service-key", "dispatch", "scheme=hmac", "template={body}") == 0
+    assert cli("grant", "service-key", "--host", "(sign)", "--until", "30d",
+               "--profiles", "dispatch", "--reason", "batch processing") == 0
+    capsys.readouterr()
+
+    assert cli("secret", "sign", "service-key", "dispatch", "scheme=hmac", "template={method}:{body}") == 0
+    out = capsys.readouterr().out
+    assert "ended 1 live signing approval(s) covering 'dispatch'." in out
+    (again,) = [line.strip() for line in out.splitlines() if "xenia grant" in line]
+    live = cli.db().execute("SELECT id FROM secret_grant WHERE name = 'service-key' "
+                            "AND host = '(sign)' AND revoked_at IS NULL").fetchall()
+    assert live == []
+    until = cli.db().execute("SELECT expires_at FROM secret_grant").fetchone()[0]
+
+    assert cli(*shlex.split(again)[1:]) == 0
+    row = cli.db().execute("SELECT profiles, reason, expires_at FROM secret_grant "
+                           "WHERE name = 'service-key' AND revoked_at IS NULL").fetchone()
+    assert (row["profiles"], row["reason"]) == ('["dispatch"]', "batch processing")
+    assert row["expires_at"][:19] == until[:19]
+
+
+def test_installing_the_same_profile_again_reports_no_ended_approval(cli, capsys):
+    assert cli("secret", "add", "service-key", "--host", "api.example.com", stdin=VALUE) == 0
+    assert cli("secret", "sign", "service-key", "dispatch", "scheme=hmac", "template={body}") == 0
+    assert cli("grant", "service-key", "--host", "(sign)", "--until", "30d",
+               "--profiles", "dispatch", "--reason", "batch processing") == 0
+    capsys.readouterr()
+
+    assert cli("secret", "sign", "service-key", "dispatch", "template={body}", "scheme=hmac") == 0
+    out = capsys.readouterr().out
+    assert "ended" not in out and "xenia grant" not in out
 
 
 def test_a_quota_is_set_shown_narrowed_and_lifted(cli, capsys):

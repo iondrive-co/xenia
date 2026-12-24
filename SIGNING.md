@@ -60,6 +60,18 @@ Callers select an approved profile by name. A profile or request cannot
 register an executable. Existing grants, including profile-scoped standing
 approvals, apply to provider signing.
 
+An approval for `(sign)` covers its profiles as they were when it was given.
+Adding or changing a profile ends every live `(sign)` approval that covers
+it: a standing one whose patterns match its name, and any session approval,
+which covers them all. One approval for `job-*` therefore ends when any
+`job-` profile changes, so install the whole set first and approve it after.
+Installing an identical profile changes nothing. `xenia secret sign` prints
+the command that gives each ended standing approval again. A call that is
+waiting for the credential store when its approval ends is refused.
+
+Approvals for a host are not ended. They cover requests to that host, with
+whatever `{{sign}}` profile the request names.
+
 ## Protocol 1
 
 Each invocation receives one UTF-8 JSON object on standard input, followed

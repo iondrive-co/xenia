@@ -215,29 +215,49 @@ def register(conn, name: str, *, backend: str | None = None,
     return dict(entry(conn, name) or {})
 
 
-def set_profile(conn, name: str, profile: str, config_json: dict) -> dict:
+def set_profile(conn, name: str, profile: str,
+                config_json: dict) -> tuple[dict, list[dict]]:
     """Store one signing profile on a credential.
 
     Both the scheme and the string it signs live here rather than in the
     caller's request: a caller that chooses what gets signed could have
     arbitrary bytes signed with the key.
     """
-    row = entry(conn, name)
-    if row is None:
+    if entry(conn, name) is None:
         raise ValueError(f"no credential called '{name}'")
     scheme = config_json.get("scheme")
     if not isinstance(scheme, str) or scheme not in signing.schemes():
         raise ValueError(f"no signing scheme called {scheme!r} — xenia has: "
                          f"{', '.join(sorted(signing.schemes()))}")
-    try:
-        held = json.loads(row["schemes"]) if row["schemes"] else {}
-    except (TypeError, ValueError):
-        held = {}
-    held[profile] = config_json
-    conn.execute("UPDATE secret SET schemes = ? WHERE name = ?",
-                 (json.dumps(held), name))
-    conn.commit()
-    return held
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        row = entry(conn, name)
+        if row is None:
+            raise ValueError(f"no credential called '{name}'")
+        try:
+            held = json.loads(row["schemes"]) if row["schemes"] else {}
+        except (TypeError, ValueError):
+            held = {}
+        if not isinstance(held, dict):
+            held = {}
+        if profile in held and (json.dumps(held[profile], sort_keys=True)
+                                == json.dumps(config_json, sort_keys=True)):
+            return held, []
+        held[profile] = config_json
+        conn.execute("UPDATE secret SET schemes = ? WHERE name = ?",
+                     (json.dumps(held), name))
+        return held, _revoke_grants_for_profile(conn, name, profile)
+
+
+def _revoke_grants_for_profile(conn, name: str, profile: str) -> list[dict]:
+    now = stamp(utcnow())
+    covering = [dict(row) for row in conn.execute(
+        "SELECT * FROM secret_grant WHERE name = ? AND host = ? "
+        "  AND revoked_at IS NULL AND ceiling_at > ? ORDER BY id",
+        (name, SIGN_SCOPE, now)).fetchall() if grant_covers(row, profile)]
+    conn.executemany("UPDATE secret_grant SET revoked_at = ? WHERE id = ?",
+                     [(now, row["id"]) for row in covering])
+    return [row for row in covering if row["expires_at"] > now]
 
 
 def body_policy_of(row) -> dict:
@@ -2372,6 +2392,15 @@ def _sign_only(conn, request: dict, *, store=None, notify: bool = True) -> dict:
             raise Refusal(
                 f"'{name}' has no signing profile called '{profile_name}'",
                 code="off-policy")
+        if live_grant(conn, name, SIGN_SCOPE, True, profile_name) is None:
+            _let_go(conn, name)
+            raise Refusal(
+                f"the approval for signing '{profile_name}' with '{name}' "
+                f"ended while this call was waiting: it was revoked, it ran "
+                f"out, or the profile was changed. Nothing was signed."
+                + _why_not({"how": "unasked"}, name, SIGN_SCOPE, True,
+                           profile_name),
+                code="unapproved")
 
         text, is_json = _json_body(payload)
         with _stage("bookkeep"):

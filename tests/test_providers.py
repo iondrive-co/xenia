@@ -187,7 +187,7 @@ def test_an_unavailable_provider_can_be_stored_and_reports_in_capabilities(conn,
     site_config({"signing_providers": {"example-signing": {
         "command": ["/srv/repos/shop/missing-signer"]}}})
     broker.register(conn, "service-key", backend="memory")
-    held = broker.set_profile(conn, "service-key", "submit", {"scheme": "example-signing"})
+    held, _ended = broker.set_profile(conn, "service-key", "submit", {"scheme": "example-signing"})
     assert held["submit"]["scheme"] == "example-signing"
     answer = broker.Server.__new__(broker.Server).handle({"op": "ops"})
     assert answer["schemes"]["example-signing"] is False

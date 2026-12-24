@@ -125,6 +125,8 @@ def test_a_changed_profile_is_used_at_once(signer):
     store = Store()
     assert sign(signer, store)["signature"].endswith(":1")
     broker.set_profile(signer, "service-key", "submit", {"scheme": "example-signing", "limit": 2})
+    assert sign(signer, store)["code"] == "unapproved"
+    approve(signer)
     assert sign(signer, store)["signature"].endswith(":2")
 
 
@@ -226,3 +228,81 @@ def test_the_server_migrates_once_and_sees_a_revoke_at_once(signer, tmp_path, mo
     assert after["held"] == []
     served = [flag for flag in opened if flag is not None]
     assert served[:1] == [False] and served[1:] == [True] * (len(served) - 1)
+
+
+@pytest.mark.parametrize("ends", ["profile", "revoke"])
+def test_an_approval_that_ends_while_the_store_answers_signs_nothing(signer, tmp_path, ends):
+    approve(signer)
+    other = db.connect(tmp_path / "audit.db")
+
+    class Slow(Store):
+        def get(self, name):
+            if ends == "profile":
+                broker.set_profile(other, "service-key", "submit",
+                                   {"scheme": "example-signing", "limit": 2})
+            else:
+                broker.revoke(other, "service-key")
+            return super().get(name)
+
+    answer = sign(signer, Slow())
+    other.close()
+    assert answer["code"] == "unapproved"
+    assert "ended while this call was waiting" in answer["refused"]
+    assert broker.held_names() == []
+
+
+def test_a_lapsed_approval_is_not_revived_after_its_profile_changed(signer):
+    held = broker.grant(signer, "service-key", broker.SIGN_SCOPE, mutating=True, source="prompt")
+    signer.execute("UPDATE secret_grant SET expires_at = ? WHERE id = ?",
+                   (broker.stamp(broker.utcnow() - timedelta(seconds=1)), held["id"]))
+    signer.commit()
+    _profiles, ended = broker.set_profile(signer, "service-key", "submit",
+                                          {"scheme": "example-signing", "limit": 2})
+    assert ended == []
+    signer.execute(*broker._extend(held, True))
+    signer.commit()
+    assert broker.live_grant(signer, "service-key", broker.SIGN_SCOPE, True, "submit") is None
+
+
+def test_two_writers_do_not_undo_each_others_profiles(signer, tmp_path):
+    path = tmp_path / "audit.db"
+    failures = []
+
+    def install(prefix):
+        conn = db.connect(path)
+        try:
+            for number in range(15):
+                broker.set_profile(conn, "service-key", f"{prefix}-{number}",
+                                   {"scheme": "example-signing", "limit": number})
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            conn.close()
+
+    writers = [threading.Thread(target=install, args=(prefix,)) for prefix in ("shop", "infra", "job")]
+    for writer in writers:
+        writer.start()
+    for writer in writers:
+        writer.join()
+    assert failures == []
+    assert len(broker.installed_profiles(signer, "service-key")) == 46
+
+
+def test_a_profile_and_the_approvals_it_ends_are_saved_together(signer, monkeypatch):
+    approve(signer)
+
+    def broken(*_args):
+        raise RuntimeError("stopped halfway")
+
+    monkeypatch.setattr(broker, "_revoke_grants_for_profile", broken)
+    with pytest.raises(RuntimeError):
+        broker.set_profile(signer, "service-key", "submit", {"scheme": "example-signing", "limit": 2})
+    signer.commit()
+    assert broker.profile_of(signer, "service-key", "submit", "SIGN")["limit"] == 1
+    assert broker.live_grant(signer, "service-key", broker.SIGN_SCOPE, True, "submit") is not None
+
+
+def test_an_identical_profile_leaves_the_credential_untouched(signer):
+    before = tuple(broker.entry(signer, "service-key"))
+    broker.set_profile(signer, "service-key", "submit", {"limit": 1, "scheme": "example-signing"})
+    assert tuple(broker.entry(signer, "service-key")) == before
