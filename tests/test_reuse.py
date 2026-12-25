@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import socket
+import ssl
 import threading
 import urllib.error
 
@@ -92,9 +93,11 @@ def far(monkeypatch):
         def wrap_socket(self, sock, server_hostname=None):
             return sock
 
+    server.context = Context()
+
     def secure(self, *args, context=None, **kwargs):
         http.client.HTTPConnection.__init__(self, *args, **kwargs)
-        self._context = Context()
+        self._context = server.context
 
     monkeypatch.setattr(broker.socket, "create_connection", local)
     monkeypatch.setattr(http.client.HTTPSConnection, "__init__", secure)
@@ -110,7 +113,6 @@ def site(tmp_path, monkeypatch):
     path = tmp_path / "config.json"
     monkeypatch.setenv("XENIA_CONFIG", str(path))
     monkeypatch.setattr(broker, "_egress_cache", {"stamp": None, "rule": {}})
-    monkeypatch.setattr(broker, "_egress_state", {"down_until": 0.0})
     count = iter(range(1, 100))
 
     def write(**body):
@@ -407,10 +409,9 @@ def test_calls_at_the_same_time_each_have_their_own(site, far):
 def test_a_direct_connection_is_not_used_where_the_egress_source_is_due(
         site, far):
     egress = {"source": SOURCE, "hosts": [LISTED]}
-    site(reuse={"hosts": [LISTED]}, egress=egress)
-    broker._egress_state["down_until"] = float("inf")
+    site(reuse={"hosts": [LISTED]})
     send()
-    broker._egress_state["down_until"] = 0.0
+    site(reuse={"hosts": [LISTED]}, egress=egress)
     send()
     send()
     assert far.sources == ["127.0.0.1", SOURCE]
@@ -626,3 +627,84 @@ def test_the_server_expires_and_closes_kept_connections(
     finally:
         server.stop()
     assert len(broker._pool) == 0
+
+
+@pytest.mark.parametrize("hosts", [[], [LISTED]])
+@pytest.mark.parametrize("failure,code", [
+    (ConnectionRefusedError("refused"), "unavailable"),
+    (TimeoutError("timed out"), "timeout"),
+    (ssl.SSLCertVerificationError("certificate has expired"), "unavailable"),
+])
+def test_a_call_that_never_connected_is_not_called_sent(
+        site, far, shop, monkeypatch, hosts, failure, code):
+    site(reuse={"hosts": hosts})
+    broker.set_quota(shop, "shop-key", max_requests=1, per_s=3600)
+
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    if isinstance(failure, ssl.SSLError):
+        monkeypatch.setattr(far.context, "wrap_socket", fail)
+    else:
+        monkeypatch.setattr(broker.socket, "create_connection", fail)
+    for _ in range(2):
+        answer = ask(shop, method="POST", body={"count": 1})
+        assert answer["code"] == code
+        assert f"no connection to {LISTED}" in answer["refused"]
+        assert "This request was not sent" in answer["refused"]
+    assert far.requests == []
+    assert ledger(shop) == [(None, code)] * 2
+    assert broker.quota_left(shop, "shop-key")["used_requests"] == 0
+
+
+@pytest.mark.parametrize("hosts", [[], [LISTED]])
+def test_a_url_that_makes_no_request_is_malformed(site, far, shop, hosts):
+    site(reuse={"hosts": hosts})
+    ask(shop)
+    answer = ask(shop, path="/v1/two words")
+    assert answer["code"] == "malformed"
+    assert "not sent" in answer["refused"]
+    assert len(far.requests) == 1
+
+
+@pytest.mark.parametrize("hosts", [[], [LISTED]])
+def test_a_write_dropped_after_it_was_sent_stays_unknown(
+        site, far, shop, hosts):
+    site(reuse={"hosts": hosts})
+    broker.set_quota(shop, "shop-key", max_requests=1, per_s=3600)
+    far.plan["drop_on"] = 1
+    answer = ask(shop, method="POST", body={"count": 1})
+    assert answer["code"] == "sent-outcome-unknown"
+    assert "refused" not in answer
+    assert len(far.requests) == 1
+    assert broker.quota_left(shop, "shop-key")["used_requests"] == 1
+
+
+def test_a_write_cut_off_part_way_stays_unknown(site, far, shop, monkeypatch):
+    site(reuse={"hosts": []})
+    real = http.client.HTTPConnection.send
+
+    def cut(self, data):
+        real(self, data[:20])
+        raise BrokenPipeError("cut off")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", cut)
+    answer = ask(shop, method="POST", body={"count": 1})
+    assert answer["code"] == "sent-outcome-unknown"
+
+
+def test_a_second_attempt_that_cannot_connect_leaves_the_first_on_record(
+        site, far, shop, monkeypatch):
+    site(reuse={"hosts": [LISTED]})
+    broker.set_quota(shop, "shop-key", max_requests=9, per_s=3600)
+    ask(shop)
+    far.plan["drop_on"] = 2
+
+    def fail(*_args, **_kwargs):
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(broker.socket, "create_connection", fail)
+    assert ask(shop)["code"] == "unavailable"
+    assert ledger(shop) == [(200, None), (None, "sent-outcome-unknown"),
+                            (None, "unavailable")]
+    assert broker.quota_left(shop, "shop-key")["used_requests"] == 2

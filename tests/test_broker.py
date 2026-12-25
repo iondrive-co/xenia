@@ -1276,7 +1276,8 @@ def test_the_connection_goes_to_the_address_that_was_checked(conn,
 
     assert "status" not in rebound, (
         "the request reached the server despite being pinned elsewhere")
-    assert rebound["code"] in ("timeout", "sent-outcome-unknown")
+    assert rebound["code"] == "unavailable"
+    assert "not sent" in rebound["refused"]
 
 
 class _Ok(__import__("http.server", fromlist=["x"]).BaseHTTPRequestHandler):

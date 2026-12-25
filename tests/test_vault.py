@@ -286,7 +286,17 @@ def test_a_dismissed_dialog_is_not_raised_again_during_the_cooldown(monkeypatch)
 
 
 def test_the_connection_is_closed_even_when_the_call_fails(monkeypatch):
-    monkeypatch.setattr(vault, "LINGER", 0.05)
+    timers = []
+
+    class Timer:
+        def __init__(self, delay, act, args=()):
+            self.delay, self.act, self.args = delay, act, args
+
+        def start(self):
+            timers.append(self)
+
+    monkeypatch.setattr(vault, "LINGER", 7.0)
+    monkeypatch.setattr(vault.threading, "Timer", Timer)
     bus = FakeBus()
 
     def explode(*_args, **_kwargs):
@@ -296,7 +306,8 @@ def test_the_connection_is_closed_even_when_the_call_fails(monkeypatch):
     with pytest.raises(Exception):
         store(bus).get("pat")
     assert not bus.closed
-    __import__("time").sleep(0.2)
+    assert [timer.delay for timer in timers] == [7.0]
+    timers[0].act(*timers[0].args)
     assert bus.closed
 
 

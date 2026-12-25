@@ -55,8 +55,8 @@ CODES = {
     "no-value": "registered, but the credential store holds no value for it",
     "unavailable": "xenia cannot do this here — a missing signing scheme, a "
                    "locked store, a busy database, a service that is not "
-                   "running. Nothing was sent",
-    "timeout": "no answer inside the timeout, before any bytes were sent",
+                   "running, a host that cannot be reached. Nothing was sent",
+    "timeout": "no connection inside the timeout. Nothing was sent",
     "sent-outcome-unknown": "the request went out and no answer came back. "
                             "Whether the far side acted on it is NOT known "
                             "from here, so it must not simply be repeated",
@@ -773,7 +773,8 @@ def check_target(url: str) -> tuple[str, str, str]:
                     f"{host} resolves to {candidate}, which is link-local — "
                     f"that range is where cloud instance metadata lives, and "
                     f"no credential of yours belongs there")
-            if not pinned:
+            if not pinned or (resolved.version == 4 and ":" in pinned
+                              and _egress_for(host, pinned)):
                 pinned = candidate
 
     return host, normalised(parts.path or "/"), pinned
@@ -1203,32 +1204,84 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _egress_cache: dict[str, Any] = {"stamp": None, "rule": {}}
-_egress_state = {"down_until": 0.0}
+EGRESS_TRIES = 3
+EGRESS_LONGEST = 30
+EGRESS_HOST = re.compile(r"[\w.*?-]+")
 _pool = reuse.Pool()
+
+
+class NoRoute(OSError):
+    pass
+
+
+class Unsent(Exception):
+    def __init__(self, cause: BaseException, host: str) -> None:
+        reason = getattr(cause, "reason", None)
+        failed = reason if isinstance(reason, OSError) else cause
+        detail = f"{type(failed).__name__}: {failed}"
+        self.code = "unavailable"
+        if isinstance(failed, NoRoute):
+            detail = str(failed)
+        elif isinstance(failed, OSError):
+            detail = f"no connection to {host} ({detail})"
+            if isinstance(failed, TimeoutError):
+                self.code = "timeout"
+        else:
+            detail = f"no HTTP request can be made of this ({detail})"
+            self.code = "malformed"
+        super().__init__(f"{detail}. This request was not sent.")
+
+
+def _egress_from(raw: Any) -> dict[str, Any]:
+    if raw is None or raw == {}:
+        return {}
+    listed = raw.get("hosts") if isinstance(raw, dict) else None
+    if listed == []:
+        return {}
+    if not isinstance(listed, list) or not all(
+            isinstance(host, str) and EGRESS_HOST.fullmatch(host)
+            for host in listed):
+        return {"hosts": ["*"], "broken": "'hosts' has to be a list of "
+                                          "hostnames, or patterns such as '*'"}
+    hosts = [host.lower().rstrip(".") for host in listed]
+    try:
+        source = ipaddress.IPv4Address(str(raw.get("source")))
+        limit = float(raw.get("connect_timeout", 2))
+    except (ValueError, TypeError) as exc:
+        return {"hosts": hosts, "broken": str(exc)}
+    if source.is_unspecified or not 0 < limit <= EGRESS_LONGEST:
+        return {"hosts": hosts,
+                "broken": f"'source' has to be one IPv4 address of this "
+                          f"machine, and 'connect_timeout' above 0 and at "
+                          f"most {EGRESS_LONGEST} seconds"}
+    return {"source": str(source), "hosts": hosts, "connect_timeout": limit}
 
 
 def _egress_rule() -> dict[str, Any]:
     path = config.site_config_path()
     try:
         stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
-    except OSError:
+        stamp: Any = (stat.st_mtime_ns, stat.st_size)
+    except FileNotFoundError:
         stamp = None
+    except OSError as exc:
+        stamp = str(exc)
     if stamp != _egress_cache["stamp"]:
-        rule: dict[str, Any] = {}
+        before = _egress_cache["rule"]
         loaded: Any = {}
         try:
-            loaded = json.loads(path.read_text() or "{}") if stamp else {}
-            raw = loaded.get("egress") if isinstance(loaded, dict) else None
-            if isinstance(raw, dict) and raw.get("hosts"):
-                rule = {
-                    "source": str(ipaddress.IPv4Address(raw["source"])),
-                    "hosts": {str(h).lower().rstrip(".") for h in raw["hosts"]},
-                    "connect_timeout": float(raw.get("connect_timeout", 2)),
-                    "cooldown": float(raw.get("cooldown", 60)),
-                }
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            rule = {}
+            text = path.read_text() if stamp else ""
+            loaded = json.loads(text) if text.strip() or before else {}
+            if not isinstance(loaded, dict):
+                raise ValueError("not a JSON object")
+            rule = _egress_from(loaded.get("egress"))
+        except (OSError, ValueError) as exc:
+            print(f"xenia: {path} cannot be read ({type(exc).__name__}: "
+                  f"{exc}); the egress rule stays as it was",
+                  file=sys.stderr, flush=True)
+            loaded = {}
+            rule = before if before or _egress_cache["stamp"] else {
+                "hosts": ["*"], "broken": "the file cannot be read as JSON"}
         try:
             kept = reuse.rule_from(loaded.get("reuse"))
         except (ValueError, TypeError, AttributeError, OverflowError):
@@ -1267,6 +1320,8 @@ def _reuse_for(target: str, pinned: str, owner: tuple,
             or host not in rule["hosts"]:
         return None
     egress = _egress_for(host, pinned)
+    if egress and "broken" in egress:
+        return None
     source = _egress_rule().get("source", "")
 
     def route(sock) -> str:
@@ -1280,38 +1335,52 @@ def _reuse_for(target: str, pinned: str, owner: tuple,
 
 def _egress_for(host: str, address: str) -> dict[str, Any] | None:
     rule = _egress_rule()
-    if not rule or time.monotonic() < _egress_state["down_until"]:
+    if not rule:
         return None
     try:
-        if ipaddress.ip_address(address).version != 4:
+        if ipaddress.ip_address(address).is_loopback:
             return None
     except ValueError:
-        return None
+        pass
     name = (host or "").lower().rstrip(".")
-    if "*" in rule["hosts"] or name in rule["hosts"]:
-        return rule
-    return None
+    return rule if _matches(name, rule["hosts"]) else None
 
 
 def _connect(address: str, port: int, timeout, source_address, host: str):
     rule = _egress_for(host, address) if source_address is None else None
-    if rule is not None:
-        limit = rule["connect_timeout"]
-        if isinstance(timeout, (int, float)):
-            limit = min(limit, timeout)
+    if rule is None:
+        return socket.create_connection((address, port), timeout, source_address)
+    if "broken" in rule:
+        raise NoRoute(
+            f"the 'egress' setting in {config.site_config_path()} cannot be "
+            f"used ({rule['broken']}), so xenia cannot tell how a request to "
+            f"{host} has to leave this machine")
+    if ":" in address:
+        raise NoRoute(f"{host} has no IPv4 address, and requests to it have "
+                      f"to leave from a configured IPv4 source address")
+    budget = rule["connect_timeout"] * EGRESS_TRIES
+    if isinstance(timeout, (int, float)):
+        budget = min(budget, timeout)
+    deadline = time.monotonic() + budget
+    limit = min(rule["connect_timeout"], budget)
+    for attempt in range(1, EGRESS_TRIES + 1):
         try:
             sock = socket.create_connection(
                 (address, port), limit, (rule["source"], 0))
         except OSError as exc:
-            _egress_state["down_until"] = time.monotonic() + rule["cooldown"]
+            limit = min(rule["connect_timeout"], deadline - time.monotonic())
+            if attempt < EGRESS_TRIES and limit > 0:
+                continue
             print(f"xenia: egress via {rule['source']} to {host} failed "
-                  f"({type(exc).__name__}: {exc}); direct for "
-                  f"{rule['cooldown']:.0f}s", file=sys.stderr, flush=True)
-        else:
-            sock.settimeout(timeout if isinstance(timeout, (int, float))
-                            else socket.getdefaulttimeout())
-            return sock
-    return socket.create_connection((address, port), timeout, source_address)
+                  f"{attempt} times ({type(exc).__name__}: {exc}); "
+                  "not sent, no direct route", file=sys.stderr, flush=True)
+            raise NoRoute(
+                f"no connection to {host} from its configured source address "
+                f"in {attempt} tries ({type(exc).__name__}: {exc}), and it "
+                f"has no other route") from exc
+        sock.settimeout(timeout if isinstance(timeout, (int, float))
+                        else socket.getdefaulttimeout())
+        return sock
 
 
 def _opener(pinned: str = ""):
@@ -1325,7 +1394,14 @@ def _opener(pinned: str = ""):
     if not pinned:
         return urllib.request.build_opener(_NoRedirects)
 
-    class Secure(http.client.HTTPSConnection):
+    class Watched:
+        def send(self, data):
+            if self.sock is None:
+                self.connect()
+            opener.wrote = True
+            super().send(data)
+
+    class Secure(Watched, http.client.HTTPSConnection):
         response_class = reuse.Answer
 
         def connect(self):
@@ -1337,7 +1413,7 @@ def _opener(pinned: str = ""):
                 ssl.create_default_context()
             self.sock = context.wrap_socket(self.sock, server_hostname=self.host)
 
-    class Plain(http.client.HTTPConnection):
+    class Plain(Watched, http.client.HTTPConnection):
         response_class = reuse.Answer
 
         def connect(self):
@@ -1361,8 +1437,10 @@ def _opener(pinned: str = ""):
         def http_open(self, req):
             return self.do_open(Plain, req)
 
-    return urllib.request.build_opener(_NoRedirects, SecureHandler(),
-                                       PlainHandler())
+    opener = urllib.request.build_opener(_NoRedirects, SecureHandler(),
+                                         PlainHandler())
+    opener.wrote = False
+    return opener
 
 
 def _origin(url: str) -> tuple[str, str, int | None]:
@@ -1389,9 +1467,12 @@ def _send(target: str, method: str, headers: dict, data: bytes | None,
         response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         response = exc
-    except BaseException:
+    except BaseException as exc:
         if request.lease is not None:
             request.lease.close()
+        if isinstance(exc, Exception) \
+                and getattr(opener, "wrote", True) is False:
+            raise Unsent(exc, urlsplit(target).hostname or "") from exc
         raise
     try:
         # ONLY a success is streamed. A redirect's body is routing, not
@@ -2066,7 +2147,6 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
             "that server's access log — a header is free and does not")
 
     redirects: list[str] = []
-    sent = False
     echoed_binary = False
     sink = _capture_target(str(capture), "response") if binary else None
 
@@ -2126,7 +2206,6 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
         return ask(left, fresh=True)
 
     try:
-        sent = True
         answer = upstream()
         for _hop in range(config.FETCH_MAX_REDIRECTS):
             location = answer["headers"].get("Location") or \
@@ -2170,6 +2249,9 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
                 break
             target = following
             answer = upstream()
+    except Unsent as unsent:
+        meter.sent = False
+        return refuse(Refusal(str(unsent), code=unsent.code))
     except Exception as exc:
         detail = scrubber.text(f"{type(exc).__name__}: {exc}")
         if meter.uncertain:
@@ -2177,7 +2259,7 @@ def _fetch(conn, request: dict, *, store=None, opener=None,
                        "its reserved allowance remains charged to HTTP quotas")
         # After the bytes went out a timeout is not a failure but an unknown:
         # the far side may have acted. Saying 'timeout' would invite a retry.
-        code = "sent-outcome-unknown" if sent else "timeout"
+        code = "sent-outcome-unknown"
         unrecorded = record(reason=detail, code=code)
         if unrecorded:
             warnings.append(f"call not recorded: {unrecorded}")
